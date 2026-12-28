@@ -6,11 +6,18 @@ Platform satu pintu untuk HIMA PGSD Universitas Alma Ata · Kabinet Cakra Sabha 
 
 ```text
 .
-├── index.html          # Aplikasi utama ( HTML + CSS + JS )
-├── assets/             # Aset lokal hasil ekstraksi dari cakra-sabha-connect-2027.zip
+├── index.html              # Markup semantik + referensi CSS/JS/aset
+├── assets/
+│   ├── css/styles.css      # Seluruh gaya tampilan
+│   ├── js/                 # Modul JavaScript berurutan
+│   │   ├── 01-core.js
+│   │   ├── 02-identity.js
+│   │   ├── 03-admin-finance.js
+│   │   ├── 04-modules.js
+│   │   └── 05-visuals.js
 │   ├── wallpaper.jpg
 │   ├── gallery/prestasi.jpg
-│   ├── logos/          # alma-ata.png, cakra-sabha.png, fitk.png, akreditasi.png, hima-pgsd.png
+│   ├── logos/              # alma-ata.png, cakra-sabha.png, fitk.png, akreditasi.png, hima-pgsd.png
 │   └── qris/qris.jpg
 └── README.md
 ```
