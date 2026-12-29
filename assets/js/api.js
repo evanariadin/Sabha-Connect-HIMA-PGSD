@@ -68,14 +68,221 @@
     });
   }
 
+  var ATT_SESSIONS_KEY = "csa_att_sessions";
+  var MAX_LOCAL_SESSIONS = 50;
+  var QUOTA_HEADROOM_BYTES = 2 * 1024 * 1024; // 2 MB ruang aman browser
+
+  // Kebijakan validasi unggahan file (single source of truth untuk seluruh modul)
+  var FILE_LIMITS = {
+    image: {
+      label: "gambar (JPG, PNG, WEBP, GIF)",
+      maxBytes: 3 * 1024 * 1024, // 3 MB
+      mimes: ["image/jpeg", "image/png", "image/webp", "image/gif"],
+      exts: [".jpg", ".jpeg", ".png", ".webp", ".gif"]
+    },
+    document: {
+      label: "dokumen (PDF, DOC/DOCX, XLS/XLSX, PPT/PPTX, TXT)",
+      maxBytes: 5 * 1024 * 1024, // 5 MB
+      mimes: [
+        "application/pdf",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "text/plain"
+      ],
+      exts: [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt"]
+    },
+    video: {
+      label: "video (MP4, WEBM)",
+      maxBytes: 10 * 1024 * 1024, // 10 MB
+      mimes: ["video/mp4", "video/webm"],
+      exts: [".mp4", ".webm"]
+    }
+  };
+  var BLOCKED_EXTS = [
+    ".svg", ".svgz", ".html", ".htm", ".xhtml", ".xml", ".js", ".mjs", ".cjs",
+    ".php", ".phtml", ".asp", ".aspx", ".jsp", ".exe", ".bat", ".cmd", ".sh",
+    ".ps1", ".vbs", ".jar", ".dll", ".msi", ".scr"
+  ];
+
   function mergeConfig() {
     var c = window.CSA_CONFIG || {};
+    var fin = c.FINANCE || {};
+    var con = c.CONTACTS || {};
+    var att = c.ATTENDANCE || {};
     return {
       SUPABASE_URL: c.SUPABASE_URL || window.SUPABASE_URL || "",
       SUPABASE_ANON_KEY: c.SUPABASE_ANON_KEY || window.SUPABASE_ANON_KEY || "",
       SUPABASE_SDK_URL: c.SUPABASE_SDK_URL || "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js",
-      STORAGE_BUCKET: c.STORAGE_BUCKET || "csa-files"
+      STORAGE_BUCKET: c.STORAGE_BUCKET || "csa-files",
+      FINANCE: {
+        BANK_NAME: fin.BANK_NAME || "BNI",
+        ACCOUNT_NUMBER: fin.ACCOUNT_NUMBER || "",
+        ACCOUNT_HOLDER: fin.ACCOUNT_HOLDER || "",
+        QRIS_PATH: fin.QRIS_PATH || "assets/qris/qris.jpg",
+        QRIS_HOLDER: fin.QRIS_HOLDER || "",
+        QRIS_DRIVE_URL: fin.QRIS_DRIVE_URL || ""
+      },
+      CONTACTS: {
+        CHAIR_NAME: con.CHAIR_NAME || "Ketua Umum",
+        CHAIR_PHONE: con.CHAIR_PHONE || "",
+        CHAIR_DISPLAY: con.CHAIR_DISPLAY || con.CHAIR_PHONE || "",
+        VICE_NAME: con.VICE_NAME || "Wakil Ketua",
+        VICE_PHONE: con.VICE_PHONE || "",
+        VICE_DISPLAY: con.VICE_DISPLAY || con.VICE_PHONE || ""
+      },
+      ATTENDANCE: {
+        TOKEN_TTL_SECONDS: clampTtl(att.TOKEN_TTL_SECONDS)
+      }
     };
+  }
+
+  function clampTtl(sec) {
+    var n = parseInt(sec, 10);
+    if (!isFinite(n) || n <= 0) return 300;
+    return Math.max(30, Math.min(n, 3600));
+  }
+
+  function randomHex(byteLen) {
+    var len = byteLen || 24;
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      var arr = new Uint8Array(len);
+      window.crypto.getRandomValues(arr);
+      return Array.prototype.map.call(arr, function (b) {
+        return ("0" + b.toString(16)).slice(-2);
+      }).join("");
+    }
+    var out = "";
+    for (var i = 0; i < len * 2; i++) out += Math.floor(Math.random() * 16).toString(16);
+    return out;
+  }
+
+  function formatBytes(bytes) {
+    var n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(n % (1024 * 1024) === 0 ? 0 : 1).replace(".", ",") + " MB";
+    if (n >= 1024) return Math.round(n / 1024) + " KB";
+    return n + " B";
+  }
+
+  function getFileExt(name) {
+    var s = String(name || "").toLowerCase().trim();
+    var idx = s.lastIndexOf(".");
+    return idx >= 0 ? s.slice(idx) : "";
+  }
+
+  function resolveFileRule(file, category) {
+    var ext = getFileExt(file && file.name);
+    var mime = String((file && file.type) || "").toLowerCase().trim();
+    var cats = category && category !== "general" && FILE_LIMITS[category]
+      ? [category]
+      : ["image", "document", "video"];
+    for (var i = 0; i < cats.length; i++) {
+      var cat = cats[i], rule = FILE_LIMITS[cat];
+      var mimeOk = mime && rule.mimes.indexOf(mime) >= 0;
+      var extOk = ext && rule.exts.indexOf(ext) >= 0;
+      if (mimeOk && (!ext || extOk)) return { category: cat, rule: rule };
+      // Sebagian browser mengosongkan MIME untuk berkas Office (.docx/.xlsx/.pptx)
+      if (!mime && extOk) return { category: cat, rule: rule };
+    }
+    return null;
+  }
+
+  function validateFile(file, category) {
+    if (!file || typeof file.size !== "number") {
+      return { ok: false, error: "Berkas tidak valid." };
+    }
+    if (file.size <= 0) {
+      return { ok: false, error: "Berkas kosong tidak dapat diunggah." };
+    }
+    var ext = getFileExt(file.name);
+    if (ext && BLOCKED_EXTS.indexOf(ext) >= 0) {
+      return { ok: false, error: "Ekstensi berkas " + ext + " diblokir demi keamanan." };
+    }
+    var mime = String(file.type || "").toLowerCase();
+    if (mime === "image/svg+xml" || mime === "text/html" || mime === "application/javascript" || mime === "text/javascript") {
+      return { ok: false, error: "Tipe MIME " + mime + " tidak diizinkan demi keamanan." };
+    }
+    var matched = resolveFileRule(file, category);
+    if (!matched) {
+      var expected = category && FILE_LIMITS[category]
+        ? FILE_LIMITS[category].label
+        : "JPG/PNG/WEBP/GIF, PDF/Office/TXT, atau MP4/WEBM";
+      return { ok: false, error: "Tipe berkas tidak didukung. Gunakan " + expected + "." };
+    }
+    if (file.size > matched.rule.maxBytes) {
+      return {
+        ok: false,
+        error: "Ukuran berkas (" + formatBytes(file.size) + ") melebihi batas maksimal " +
+          formatBytes(matched.rule.maxBytes) + " untuk " + matched.category + "."
+      };
+    }
+    return { ok: true, category: matched.category, maxBytes: matched.rule.maxBytes };
+  }
+
+  function checkMagicBytes(file, matchedCategory) {
+    if (!file || typeof file.slice !== "function") {
+      return Promise.resolve({ ok: true });
+    }
+    var ext = getFileExt(file.name);
+    var mime = String(file.type || "").toLowerCase();
+    if (matchedCategory !== "image" && mime !== "application/pdf" && ext !== ".pdf") {
+      return Promise.resolve({ ok: true });
+    }
+    var chunk = file.slice(0, 12);
+    if (!chunk || typeof chunk.arrayBuffer !== "function") {
+      return Promise.resolve({ ok: true });
+    }
+    return chunk.arrayBuffer().then(function (buf) {
+      var b = new Uint8Array(buf);
+      if (b.length < 4) return { ok: false, error: "Isi berkas terlalu pendek atau rusak." };
+      var isPdf = b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46; // %PDF
+      if (mime === "application/pdf" || ext === ".pdf") {
+        return isPdf ? { ok: true } : { ok: false, error: "Isi berkas tidak cocok dengan format PDF." };
+      }
+      var isJpg = b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF;
+      var isPng = b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47;
+      var isGif = b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38;
+      var isWebp = b.length >= 12 &&
+        b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+        b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50;
+      if (isJpg || isPng || isGif || isWebp) return { ok: true };
+      return { ok: false, error: "Isi berkas tidak cocok dengan format gambar yang didukung (JPG/PNG/GIF/WEBP)." };
+    }).catch(function () {
+      return { ok: false, error: "Gagal membaca header berkas untuk verifikasi keamanan." };
+    });
+  }
+
+  function checkStorageQuota(fileSize) {
+    if (!navigator.storage || typeof navigator.storage.estimate !== "function") {
+      return Promise.resolve({ ok: true });
+    }
+    return navigator.storage.estimate().then(function (est) {
+      if (!est || typeof est.quota !== "number" || typeof est.usage !== "number") return { ok: true };
+      var remaining = est.quota - est.usage;
+      if (remaining < fileSize + QUOTA_HEADROOM_BYTES) {
+        return {
+          ok: false,
+          error: "Kuota penyimpanan browser hampir penuh (tersisa sekitar " +
+            formatBytes(Math.max(0, remaining)) + "). Hapus berkas lama atau gunakan tautan Drive."
+        };
+      }
+      return { ok: true, remaining: remaining };
+    }).catch(function () { return { ok: true }; });
+  }
+
+  function validateFileAsync(file, category) {
+    var sync = validateFile(file, category);
+    if (!sync.ok) return Promise.resolve(sync);
+    return checkMagicBytes(file, sync.category).then(function (magic) {
+      if (!magic.ok) return magic;
+      return checkStorageQuota(file.size).then(function (quota) {
+        if (!quota.ok) return quota;
+        return sync;
+      });
+    });
   }
 
   // --- Pembantu penyimpanan lokal (menggunakan helper aplikasi bila sudah tersedia) ---
@@ -215,7 +422,7 @@
     switch (table) {
       case "members": return "n:" + (row.name || "");
       case "transactions": return "t:" + [row.date, row.source, row.type, row.note, row.amount].join("|");
-      case "attendance": return "a:" + [row.eventId || row.event_id, row.name].join("|");
+      case "attendance": return "a:" + [row.eventId || row.event_id, row.sessionId || row.session_id || "", row.name].join("|");
       case "approvals": return "p:" + [row.title, row.number, row.date].join("|");
       case "aspirations": return "s:" + [row.title, row.date, row.body].join("|");
       case "archives": return "d:" + [row.title, row.number, row.date].join("|");
@@ -234,7 +441,18 @@
       case "transactions":
         return { id: out.id, date: out.date, source: out.source, type: out.type, note: out.note, amount: out.amount, proof_path: out.proof || out.proof_path };
       case "attendance":
-        return { id: out.id, event_id: out.eventId || out.event_id, event_title: out.event || out.event_title, name: out.name, division: out.division, status: out.status, note: out.note, recorded_at: out.time || out.recorded_at };
+        return {
+          id: out.id,
+          event_id: out.eventId || out.event_id,
+          event_title: out.event || out.event_title,
+          session_id: UUID.test(String(out.sessionId || out.session_id || "")) ? (out.sessionId || out.session_id) : null,
+          user_id: UUID.test(String(out.userId || out.user_id || "")) ? (out.userId || out.user_id) : (state.user ? state.user.id : null),
+          name: out.name,
+          division: out.division,
+          status: out.status,
+          note: out.note,
+          recorded_at: out.time || out.recorded_at
+        };
       case "approvals":
         return { id: out.id, number: out.number, author: out.author, division: out.division, category: out.category, title: out.title, description: out.desc || out.description, date: out.date, note: out.note, status: out.status, log: out.log };
       case "aspirations":
@@ -252,7 +470,7 @@
     switch (table) {
       case "members": return { id: row.id, name: row.name, role: row.role, division: row.division, photo: row.photo_url, phone: row.phone };
       case "transactions": return { id: row.id, date: row.date, source: row.source, type: row.type, note: row.note, amount: row.amount, proof: row.proof_path };
-      case "attendance": return { id: row.id, eventId: row.event_id, event: row.event_title, name: row.name, division: row.division, status: row.status, note: row.note, time: row.recorded_at };
+      case "attendance": return { id: row.id, eventId: row.event_id, event: row.event_title, sessionId: row.session_id || null, userId: row.user_id || null, name: row.name, division: row.division, status: row.status, note: row.note, time: row.recorded_at };
       case "approvals": return { id: row.id, number: row.number, author: row.author, division: row.division, category: row.category, title: row.title, desc: row.description, date: row.date, note: row.note, status: row.status, log: row.log };
       case "aspirations": return { id: row.id, title: row.title, category: row.category, body: row.body, name: row.name, contact: row.contact, file: row.file_path, date: row.date, status: row.status, reply: row.reply, publik: row.publik };
       case "archives": return { id: row.id, title: row.title, number: row.number, category: row.category, date: row.date, author: row.author, division: row.division, desc: row.description, file: row.file_path, url: row.url };
@@ -392,13 +610,250 @@
     }).catch(syncError);
   }
 
+  // --- Pembantu token & sesi presensi dinamis ---
+  function readLocalSessions() {
+    var raw = localGet(ATT_SESSIONS_KEY, []);
+    var list = Array.isArray(raw) ? raw : [];
+    // Pangkas sesi lama yang sudah kedaluwarsa > 24 jam agar kuota tetap ringan
+    var cutoff = Date.now() - 24 * 3600 * 1000;
+    return list.filter(function (s) {
+      return s && s.token && s.eventId && (Date.parse(s.expiresAt) || 0) >= cutoff;
+    }).slice(-MAX_LOCAL_SESSIONS);
+  }
+  function saveLocalSessions(list) {
+    localSet(ATT_SESSIONS_KEY, list.slice(-MAX_LOCAL_SESSIONS));
+  }
+  function normalizeSessionRow(row, source) {
+    return {
+      sessionId: row.id || row.sessionId || null,
+      eventId: row.event_id || row.eventId || "",
+      token: row.token || "",
+      issuedAt: row.issued_at || row.issuedAt || new Date().toISOString(),
+      expiresAt: row.expires_at || row.expiresAt || "",
+      opensAt: row.opens_at || row.opensAt || null,
+      closesAt: row.closes_at || row.closesAt || null,
+      active: row.active !== false,
+      source: source || "local"
+    };
+  }
+  function isWithinTimeWindow(opensAt, closesAt, eventDate) {
+    var now = new Date();
+    var localDate = now.toLocaleDateString("sv");
+    if (eventDate && localDate !== String(eventDate)) {
+      return { ok: false, reason: "Presensi hanya dibuka pada tanggal kegiatan (" + eventDate + ")." };
+    }
+    var cur = now.toTimeString().slice(0, 5);
+    var o = opensAt ? String(opensAt).slice(0, 5) : "";
+    var c = closesAt ? String(closesAt).slice(0, 5) : "";
+    if (o && c && (cur < o || cur > c)) {
+      return { ok: false, reason: "Di luar jendela waktu presensi (" + o + "–" + c + ")." };
+    }
+    return { ok: true };
+  }
+  function issueAttendanceToken(eventId, options) {
+    if (!eventId) return fail(new Error("ID kegiatan wajib diisi."));
+    var opts = options || {};
+    var cfgTtl = state.config && state.config.ATTENDANCE ? state.config.ATTENDANCE.TOKEN_TTL_SECONDS : 300;
+    var ttl = clampTtl(opts.ttlSeconds || cfgTtl);
+    var opensAt = opts.opensAt ? String(opts.opensAt).slice(0, 5) : null;
+    var closesAt = opts.closesAt ? String(opts.closesAt).slice(0, 5) : null;
+
+    if (state.mode === "supabase" && state.client) {
+      var prev = opts.deactivatePrevious && opts.previousSessionId && UUID.test(String(opts.previousSessionId))
+        ? deactivateAttendanceToken(opts.previousSessionId).catch(function () {})
+        : Promise.resolve();
+      return prev.then(function () {
+        return state.client.rpc("csa_issue_attendance_token", {
+          p_event_id: String(eventId),
+          p_ttl_seconds: ttl,
+          p_opens_at: opensAt || null,
+          p_closes_at: closesAt || null
+        }).then(function (r) {
+          if (r.error) return { data: null, error: r.error };
+          var row = Array.isArray(r.data) ? r.data[0] : r.data;
+          if (!row) return fail(new Error("Server tidak mengembalikan token sesi."));
+          return ok(normalizeSessionRow(row, "supabase"));
+        });
+      });
+    }
+
+    // Fallback aman mode lokal (disimpan di browser ini)
+    var sessions = readLocalSessions();
+    if (opts.deactivatePrevious) {
+      sessions.forEach(function (s) {
+        if (s.eventId === String(eventId) && s.active) s.active = false;
+      });
+    }
+    var nowMs = Date.now();
+    var session = normalizeSessionRow({
+      sessionId: "sess-" + nowMs + "-" + randomHex(4),
+      eventId: String(eventId),
+      token: randomHex(24),
+      issuedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + ttl * 1000).toISOString(),
+      opensAt: opensAt,
+      closesAt: closesAt,
+      active: true
+    }, "local");
+    sessions.push(session);
+    saveLocalSessions(sessions);
+    return ok(session);
+  }
+  function deactivateAttendanceToken(sessionId) {
+    if (!sessionId) return ok(true);
+    if (state.mode === "supabase" && state.client && UUID.test(String(sessionId))) {
+      return state.client.from("attendance_sessions").update({ active: false }).eq("id", sessionId)
+        .then(function (r) { return r.error ? { data: null, error: r.error } : ok(true); });
+    }
+    var sessions = readLocalSessions();
+    sessions.forEach(function (s) {
+      if (String(s.sessionId) === String(sessionId)) s.active = false;
+    });
+    saveLocalSessions(sessions);
+    return ok(true);
+  }
+  function verifyAttendanceToken(eventId, token, eventMeta) {
+    var cleanTok = String(token || "").trim();
+    if (!eventId) return ok({ valid: false, reason: "Kegiatan tidak valid.", sessionId: null, source: state.mode });
+    if (!cleanTok) return ok({ valid: false, reason: "Token presensi wajib diisi.", sessionId: null, source: state.mode });
+
+    if (state.mode === "supabase" && state.client) {
+      return state.client.rpc("csa_verify_attendance_token", {
+        p_event_id: String(eventId),
+        p_token: cleanTok
+      }).then(function (r) {
+        if (r.error) return { data: null, error: r.error };
+        var row = Array.isArray(r.data) ? r.data[0] : r.data;
+        if (!row) return ok({ valid: false, reason: "Token tidak valid.", sessionId: null, source: "supabase" });
+        return ok({
+          valid: !!row.valid,
+          reason: row.reason || (row.valid ? "Token valid." : "Token tidak valid."),
+          sessionId: row.session_id || null,
+          source: "supabase"
+        });
+      });
+    }
+
+    var sessions = readLocalSessions();
+    var s = sessions.find(function (x) { return x.token === cleanTok && x.eventId === String(eventId); });
+    if (!s) {
+      return ok({ valid: false, reason: "Token tidak dikenal atau tidak cocok dengan kegiatan.", sessionId: null, source: "local" });
+    }
+    if (!s.active) {
+      return ok({ valid: false, reason: "Token sudah dinonaktifkan; gunakan QR terbaru.", sessionId: s.sessionId, source: "local" });
+    }
+    if (Date.now() > Date.parse(s.expiresAt)) {
+      return ok({ valid: false, reason: "Token kedaluwarsa; minta QR baru.", sessionId: s.sessionId, source: "local" });
+    }
+    var meta = eventMeta || {};
+    var win = isWithinTimeWindow(s.opensAt || meta.open, s.closesAt || meta.close, meta.date);
+    if (!win.ok) {
+      return ok({ valid: false, reason: win.reason, sessionId: s.sessionId, source: "local" });
+    }
+    return ok({ valid: true, reason: "Token valid (mode lokal).", sessionId: s.sessionId, source: "local" });
+  }
+  function findDuplicateAttendance(params) {
+    var p = params || {};
+    var list = localRead("attendance", []);
+    var arr = Array.isArray(list) ? list : [];
+    var targetName = String(p.name || "").trim().toLowerCase();
+    var targetUser = p.userId || (state.user && state.user.id) || "";
+    return arr.find(function (r) {
+      if (!r) return false;
+      var sameUser = targetUser && r.userId && String(r.userId) === String(targetUser);
+      var sameName = targetName && String(r.name || "").trim().toLowerCase() === targetName;
+      if (!sameUser && !sameName) return false;
+      if (p.sessionId && r.sessionId && String(r.sessionId) === String(p.sessionId)) return true;
+      if (p.eventId && String(r.eventId || r.event_id || "") === String(p.eventId)) return true;
+      return false;
+    }) || null;
+  }
+  function recordAttendance(payload) {
+    var entry = Object.assign({}, payload || {});
+    var currentUserId = entry.userId || (state.user && state.user.id) || null;
+    var dup = findDuplicateAttendance({
+      eventId: entry.eventId,
+      sessionId: entry.sessionId,
+      name: entry.name,
+      userId: currentUserId
+    });
+    if (dup) {
+      return fail(new Error("Presensi untuk sesi/kegiatan ini sudah tercatat (" + dup.name + " · " + dup.status + ")."));
+    }
+
+    var localItem = {
+      eventId: String(entry.eventId),
+      event: String(entry.event || ""),
+      sessionId: entry.sessionId || null,
+      userId: currentUserId,
+      name: String(entry.name || "").trim(),
+      division: String(entry.division || ""),
+      status: String(entry.status || "Hadir"),
+      note: String(entry.note || "").trim(),
+      time: entry.time || new Date().toLocaleString("id-ID")
+    };
+
+    if (state.mode === "supabase" && state.client) {
+      if (!state.user) {
+        return fail(new Error("Silakan login terlebih dahulu untuk mengirim presensi ke server."));
+      }
+      var dbRow = {
+        event_id: localItem.eventId,
+        event_title: localItem.event,
+        session_id: UUID.test(String(localItem.sessionId || "")) ? localItem.sessionId : null,
+        user_id: state.user.id,
+        name: localItem.name,
+        division: localItem.division,
+        status: localItem.status,
+        note: localItem.note || null,
+        recorded_at: new Date().toISOString()
+      };
+      return state.client.from("attendance").insert(dbRow).select().single().then(function (r) {
+        if (r.error) {
+          if (r.error.code === "23505" || /duplicate key|unique/i.test(r.error.message || "")) {
+            return fail(new Error("Presensi untuk sesi/kegiatan ini sudah tercatat di server."));
+          }
+          return fail(r.error);
+        }
+        var saved = fromDbRow("attendance", r.data);
+        var cur = localGet("attendance", []);
+        cur.push(saved);
+        localSet("attendance", cur);
+        return ok(saved);
+      });
+    }
+
+    var list = localRead("attendance", []);
+    if (!Array.isArray(list)) list = [];
+    localItem.id = "att-" + Date.now() + "-" + randomHex(3);
+    list.push(localItem);
+    try {
+      localSave("attendance", list);
+    } catch (e) {
+      return fail(new Error("Penyimpanan browser penuh. Presensi gagal disimpan."));
+    }
+    localHist("Presensi dicatat: " + localItem.name + " (" + localItem.event + " · " + localItem.status + ")");
+    return ok(localItem);
+  }
+
   // --- API publik ---
   var api = {
     get mode() { return state.mode; },
     get client() { return state.client; },
     get role() { return state.role; },
     get user() { return state.user; },
+    get config() { return state.config || mergeConfig(); },
     ready: null,
+    FILE_LIMITS: FILE_LIMITS,
+    formatBytes: formatBytes,
+    validateFile: validateFile,
+    validateFileAsync: validateFileAsync,
+    issueAttendanceToken: issueAttendanceToken,
+    verifyAttendanceToken: verifyAttendanceToken,
+    deactivateAttendanceToken: deactivateAttendanceToken,
+    findDuplicateAttendance: findDuplicateAttendance,
+    recordAttendance: recordAttendance,
+    getLocalSessions: readLocalSessions,
     list: function (t, f) {
       if (TABLES.indexOf(t) < 0) return fail(new Error("Tabel tidak dikenal: " + t));
       return state.mode === "supabase" ? sbList(t, f) : localList(t, f);
@@ -448,11 +903,20 @@
       if (!state.client) return { data: { subscription: { unsubscribe: function () {} } } };
       return state.client.auth.onAuthStateChange(cb);
     },
-    uploadFile: function (file, folder) {
+    uploadFile: function (file, folder, category) {
       if (!state.client) return fail(new Error("Supabase belum aktif"));
-      var path = (folder || "umum") + "/" + Date.now() + "-" + file.name.replace(/[^\w.-]/g, "_");
-      return state.client.storage.from(state.config.STORAGE_BUCKET).upload(path, file)
-        .then(function (r) { return r.error ? { data: null, error: r.error } : { data: { path: path }, error: null }; });
+      return validateFileAsync(file, category || "general").then(function (check) {
+        if (!check.ok) return fail(new Error(check.error));
+        var safeName = String(file.name || "file").replace(/[^\w.-]/g, "_").slice(-120);
+        var ownerPrefix = state.user && state.user.id ? (state.user.id + "/") : "";
+        var path = ownerPrefix + (folder || "umum") + "/" + Date.now() + "-" + safeName;
+        return state.client.storage.from(state.config.STORAGE_BUCKET).upload(path, file, {
+          contentType: file.type || undefined,
+          upsert: false
+        }).then(function (r) {
+          return r.error ? { data: null, error: r.error } : { data: { path: path }, error: null };
+        });
+      });
     },
     signedUrl: function (path) {
       if (!state.client) return ok("");
@@ -554,8 +1018,12 @@
   }
 
   function init() {
-    return loadOptionalConfig("assets/js/config.js").then(function () {
+    state.config = mergeConfig();
+    return loadOptionalConfig("assets/js/config.js").then(function (loaded) {
       state.config = mergeConfig();
+      if (loaded && typeof render === "function") {
+        try { render(); } catch (e) {}
+      }
       if (isPlaceholder(state.config.SUPABASE_URL, state.config.SUPABASE_ANON_KEY)) {
         state.mode = "local";
         return api;

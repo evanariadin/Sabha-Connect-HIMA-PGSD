@@ -23,6 +23,6 @@ document.addEventListener("error",e=>{
 },true);
 function renderVisuals(prev){return function(){prev();const c=el("content");
 if(current==="Dashboard")c.insertAdjacentHTML("afterbegin",`<div class="hero2"><img src="${csxWP}" alt="Keluarga besar HIMA PGSD Universitas Alma Ata"><div><h2>CAKRA SABHA CONNECT</h2><p>One Platform. One Community. One Purpose.</p></div></div>`);
-if(current==="Keuangan HIMA")c.querySelector(".qrbig")?.insertAdjacentHTML("afterend",`<p style="text-align:center">Nama penerima di QRIS: <b>Fadlan qolbi</b></p>`)}};
+if(current==="Keuangan HIMA"){const qh=csaFin().QRIS_HOLDER||"";if(qh)c.querySelector(".qrbig")?.insertAdjacentHTML("afterend",`<p style="text-align:center">Nama penerima di QRIS: <b>${E(qh)}</b></p>`)}}};
 render=renderVisuals(render);
 render();swap();

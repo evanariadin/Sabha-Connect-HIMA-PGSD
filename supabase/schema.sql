@@ -54,10 +54,24 @@ create table if not exists public.transactions (
   updated_at timestamptz not null default now()
 );
 
+create table if not exists public.attendance_sessions (
+  id uuid primary key default gen_random_uuid(),
+  event_id text not null,
+  token text not null unique,
+  issued_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  opens_at time,
+  closes_at time,
+  active boolean not null default true,
+  created_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
 create table if not exists public.attendance (
   id uuid primary key default gen_random_uuid(),
   event_id text not null,
   event_title text,
+  session_id uuid references public.attendance_sessions(id) on delete set null,
   member_id uuid references public.members(id) on delete set null,
   user_id uuid references auth.users(id) on delete set null,
   name text not null,
@@ -70,6 +84,10 @@ create table if not exists public.attendance (
   updated_at timestamptz not null default now(),
   unique (event_id, name)
 );
+
+alter table public.attendance add column if not exists session_id uuid references public.attendance_sessions(id) on delete set null;
+create unique index if not exists idx_attendance_session_name on public.attendance(session_id, name) where session_id is not null;
+create unique index if not exists idx_attendance_session_user on public.attendance(session_id, user_id) where user_id is not null;
 
 create table if not exists public.approvals (
   id uuid primary key default gen_random_uuid(),
@@ -157,6 +175,8 @@ create table if not exists public.audit_logs (
 create index if not exists idx_members_user on public.members(user_id);
 create index if not exists idx_dues_member on public.dues(year, member_id);
 create index if not exists idx_attendance_event on public.attendance(event_id);
+create index if not exists idx_attendance_session on public.attendance(session_id);
+create index if not exists idx_attendance_tokens_event on public.attendance_sessions(event_id, expires_at desc);
 create index if not exists idx_audit_created on public.audit_logs(created_at desc);
 
 -- ---------------------------------------------------------------------
@@ -189,6 +209,55 @@ $$;
 create or replace function public.csa_is_treasurer()
 returns boolean language sql stable security definer set search_path = public as $$
   select public.csa_role() in ('Admin','Ketua Umum','Bendahara');
+$$;
+
+-- Token presensi dinamis: hanya pengurus (Sekretaris/Ketua/Admin) yang menerbitkan
+create or replace function public.csa_issue_attendance_token(
+  p_event_id text,
+  p_ttl_seconds integer default 300,
+  p_opens_at time default null,
+  p_closes_at time default null
+)
+returns public.attendance_sessions
+language plpgsql security definer set search_path = public as $$
+declare v_ttl integer := greatest(30, least(coalesce(p_ttl_seconds, 300), 3600));
+begin
+  if not public.csa_is_secretary() then
+    raise exception 'Hanya Sekretaris/Ketua/Admin yang dapat menerbitkan token presensi';
+  end if;
+  return query insert into public.attendance_sessions
+    (event_id, token, expires_at, opens_at, closes_at, created_by)
+    values (p_event_id, encode(gen_random_bytes(24), 'hex'), now() + make_interval(secs => v_ttl), p_opens_at, p_closes_at, auth.uid())
+    returning *;
+end;
+$$;
+
+-- Validasi token + kedaluwarsa + jendela waktu kegiatan
+create or replace function public.csa_verify_attendance_token(
+  p_event_id text,
+  p_token text
+)
+returns table (valid boolean, reason text, session_id uuid)
+language plpgsql stable security definer set search_path = public as $$
+declare s public.attendance_sessions;
+begin
+  select * into s from public.attendance_sessions where token = p_token and event_id = p_event_id;
+  if not found then
+    return query select false, 'Token tidak dikenal atau tidak cocok dengan kegiatan', null::uuid; return;
+  end if;
+  if not s.active then
+    return query select false, 'Token sudah dinonaktifkan', s.id; return;
+  end if;
+  if now() > s.expires_at then
+    return query select false, 'Token kedaluwarsa; minta QR baru', s.id; return;
+  end if;
+  if s.opens_at is not null and s.closes_at is not null then
+    if (now() at time zone 'Asia/Jakarta')::time not between s.opens_at and s.closes_at then
+      return query select false, 'Di luar jendela waktu presensi kegiatan', s.id; return;
+    end if;
+  end if;
+  return query select true, 'Token valid', s.id;
+end;
 $$;
 
 create or replace function public.csa_touch_updated_at()
@@ -256,8 +325,9 @@ end $$;
 --    Pengurus: hak tulis sesuai tugas (Ketua, Sekretaris, Bendahara, Admin).
 -- ---------------------------------------------------------------------
 
-alter table public.members      enable row level security;
-alter table public.dues         enable row level security;
+alter table public.members             enable row level security;
+alter table public.attendance_sessions enable row level security;
+alter table public.dues                enable row level security;
 alter table public.transactions enable row level security;
 alter table public.attendance   enable row level security;
 alter table public.approvals    enable row level security;
@@ -269,9 +339,12 @@ alter table public.audit_logs   enable row level security;
 grant usage on schema public to authenticated;
 grant select, insert, update, delete on public.members, public.dues, public.transactions,
   public.attendance, public.approvals, public.aspirations, public.archives, public.gallery to authenticated;
+grant select, insert, update on public.attendance_sessions to authenticated;
 grant select on public.audit_logs to authenticated;
 grant execute on function public.csa_role(), public.csa_is_admin(), public.csa_is_chair(),
-  public.csa_is_secretary(), public.csa_is_treasurer() to authenticated;
+  public.csa_is_secretary(), public.csa_is_treasurer(),
+  public.csa_issue_attendance_token(text, integer, time, time),
+  public.csa_verify_attendance_token(text, text) to authenticated;
 
 -- members
 drop policy if exists "members_read" on public.members;
@@ -312,6 +385,17 @@ create policy "transactions_update_treasurer" on public.transactions for update 
 drop policy if exists "transactions_delete_treasurer" on public.transactions;
 create policy "transactions_delete_treasurer" on public.transactions for delete to authenticated
   using (public.csa_is_treasurer());
+
+-- attendance_sessions (token QR dinamis: terbitkan & kelola hanya pengurus)
+drop policy if exists "sessions_read_staff" on public.attendance_sessions;
+create policy "sessions_read_staff" on public.attendance_sessions for select to authenticated
+  using (public.csa_is_secretary() or created_by = auth.uid());
+drop policy if exists "sessions_insert_staff" on public.attendance_sessions;
+create policy "sessions_insert_staff" on public.attendance_sessions for insert to authenticated
+  with check (public.csa_is_secretary());
+drop policy if exists "sessions_update_staff" on public.attendance_sessions;
+create policy "sessions_update_staff" on public.attendance_sessions for update to authenticated
+  using (public.csa_is_secretary()) with check (public.csa_is_secretary());
 
 -- attendance (anggota kirim presensi sendiri; Sekretaris/Ketua/Admin kelola)
 drop policy if exists "attendance_read" on public.attendance;
